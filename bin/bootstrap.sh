@@ -43,14 +43,16 @@ export DEBIAN_FRONTEND=noninteractive
 export NEEDRESTART_SUSPEND=1
 
 step() { printf '\n==> %s\n' "$*"; }
-die()  { printf 'Error: %s\n' "$*" >&2; exit 1; }
+die() {
+  printf 'Error: %s\n' "$*" >&2
+  exit 1
+}
 # apt-get without prompts: waits up to 5 minutes if another process holds the
 # apt lock, and keeps existing config files when a package ships a new version
 apt_get() {
   apt-get -y -o DPkg::Lock::Timeout=300 \
     -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "$@"
 }
-
 
 # 1. Packages, hostname, timezone -------------------------------------------
 
@@ -72,16 +74,15 @@ set_identity() {
   step "Setting hostname to $HOST"
   # Stop cloud-init restoring the provider's hostname on reboot
   if [[ -d /etc/cloud/cloud.cfg.d ]]; then
-    echo 'preserve_hostname: true' > /etc/cloud/cloud.cfg.d/99-hostname.cfg
+    echo 'preserve_hostname: true' >/etc/cloud/cloud.cfg.d/99-hostname.cfg
   fi
   hostnamectl set-hostname "$HOST"
   # 127.0.1.1 is the Debian/Ubuntu convention for a machine's own name;
   # 127.0.0.1 stays as localhost
   grep -qE "^127\.0\.1\.1[[:space:]]+$HOST\$" /etc/hosts ||
-    echo "127.0.1.1 $HOST" >> /etc/hosts
+    echo "127.0.1.1 $HOST" >>/etc/hosts
   timedatectl set-timezone "$TIMEZONE"
 }
-
 
 # Headroom for building Caddy on a small server
 add_swap() {
@@ -92,10 +93,9 @@ add_swap() {
     mkswap /swapfile >/dev/null
   fi
   grep -q '^/swapfile ' /etc/fstab ||
-    echo '/swapfile none swap sw 0 0' >> /etc/fstab
-  swapon --show=NAME --noheadings | grep -qx /swapfile || swapon /swapfile
+    echo '/swapfile none swap sw 0 0' >>/etc/fstab
+  grep -qx /swapfile <<<"$(swapon --show=NAME --noheadings)" || swapon /swapfile
 }
-
 
 # 2. Users ------------------------------------------------------------------
 
@@ -122,7 +122,7 @@ create_users() {
   # ci may run the deploy script as deploy, and nothing else
   local tmp
   tmp=$(mktemp)
-  echo "ci ALL=(deploy) NOPASSWD: $DEPLOY_SCRIPT" > "$tmp"
+  echo "ci ALL=(deploy) NOPASSWD: $DEPLOY_SCRIPT" >"$tmp"
   visudo -cqf "$tmp" || die "generated sudoers file is invalid"
   install -m 0440 "$tmp" /etc/sudoers.d/ci-deploy
   rm -f "$tmp"
@@ -143,7 +143,7 @@ harden_sshd() {
   fi
 
   # The first value wins in sshd, so this must sort before cloud-init's file
-  cat > /etc/ssh/sshd_config.d/00-infra.conf <<'EOF'
+  cat >/etc/ssh/sshd_config.d/00-infra.conf <<'EOF'
 PermitRootLogin no
 PasswordAuthentication no
 KbdInteractiveAuthentication no
@@ -152,7 +152,6 @@ EOF
   sshd -t || die "sshd config is invalid; not restarting it"
   systemctl restart ssh
 }
-
 
 # 3. Tailscale --------------------------------------------------------------
 
@@ -175,7 +174,7 @@ install_tailscale() {
     [[ -n $key ]] || die "no auth key given"
     # Pass it by file so it never shows in the process list
     keyfile=$(mktemp)
-    printf '%s' "$key" > "$keyfile"
+    printf '%s' "$key" >"$keyfile"
     # accept-dns=false: Pi-hole runs on one of these servers, so they must not
     # depend on it for DNS
     if ! tailscale up --ssh --accept-dns=false --hostname="$HOST" \
@@ -187,7 +186,6 @@ install_tailscale() {
   fi
   tailscale set --auto-update --accept-dns=false
 }
-
 
 # 4. Automatic updates ------------------------------------------------------
 
@@ -213,7 +211,6 @@ EOF
   echo "Unattended-Upgrade::Automatic-Reboot-Time \"$REBOOT_TIME\";" >>"$conf"
 }
 
-
 # 5. Docker -----------------------------------------------------------------
 
 # - The "local" log driver rotates logs and still works with `docker logs`.
@@ -223,7 +220,7 @@ EOF
 configure_docker() {
   local tmp
   tmp=$(mktemp)
-  cat > "$tmp" <<'EOF'
+  cat >"$tmp" <<'EOF'
 {
   "log-driver": "local",
   "log-opts": { "max-size": "10m", "max-file": "5" },
@@ -246,7 +243,7 @@ install_docker() {
   install -d -m 0755 /etc/apt/keyrings
   curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
   chmod a+r /etc/apt/keyrings/docker.asc
-  cat > /etc/apt/sources.list.d/docker.sources <<EOF
+  cat >/etc/apt/sources.list.d/docker.sources <<EOF
 Types: deb
 URIs: https://download.docker.com/linux/ubuntu
 Suites: $CODENAME
@@ -264,7 +261,6 @@ EOF
   usermod -aG docker deploy
 }
 
-
 # 6. SOPS and this server's age key -----------------------------------------
 
 install_sops() {
@@ -273,7 +269,7 @@ install_sops() {
   # Some sha256sum builds print "FAILED open or read" even with --status, so
   # check the file is there first
   if ! { [[ -x /usr/local/bin/sops ]] &&
-         echo "${!sum_var}  /usr/local/bin/sops" | sha256sum -c --status &>/dev/null; }; then
+    echo "${!sum_var}  /usr/local/bin/sops" | sha256sum -c --status &>/dev/null; }; then
     tmp=$(mktemp)
     curl -fsSL -o "$tmp" \
       "https://github.com/getsops/sops/releases/download/$SOPS_VERSION/sops-$SOPS_VERSION.linux.$ARCH"
@@ -285,12 +281,14 @@ install_sops() {
   # Never replaced: a new key couldn't read secrets encrypted to the old one
   install -d -m 0750 -o root -g deploy /etc/sops /etc/sops/age
   if [[ ! -s $AGE_KEY ]]; then
-    (umask 077; age-keygen -o "$AGE_KEY" 2>/dev/null)
+    (
+      umask 077
+      age-keygen -o "$AGE_KEY" 2>/dev/null
+    )
   fi
   chown root:deploy "$AGE_KEY"
   chmod 0640 "$AGE_KEY"
 }
-
 
 # 7. The infra repo ---------------------------------------------------------
 
@@ -299,7 +297,7 @@ clone_repo() {
   install -d -m 0755 -o deploy -g deploy "$REPO_DIR"
 
   # Let other users run read-only git commands in a folder owned by deploy
-  git config --system --get-all safe.directory 2>/dev/null | grep -qxF "$REPO_DIR" ||
+  grep -qxF "$REPO_DIR" <<<"$(git config --system --get-all safe.directory 2>/dev/null)" ||
     git config --system --add safe.directory "$REPO_DIR"
 
   if [[ -d $REPO_DIR/.git ]]; then
@@ -310,7 +308,6 @@ clone_repo() {
     echo "Could not clone it. Is the repo public yet?" >&2
   fi
 }
-
 
 summary() {
   step "Done"
@@ -384,7 +381,7 @@ main() {
   [[ $HOST =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]] || die "invalid host name: $HOST"
   [[ $ADMIN =~ ^[a-z][a-z0-9-]*$ ]] || die "invalid user name: $ADMIN"
   case $ADMIN in
-    root|deploy|ci) die "choose a personal user name, not '$ADMIN'" ;;
+    root | deploy | ci) die "choose a personal user name, not '$ADMIN'" ;;
   esac
 
   # shellcheck source=/dev/null

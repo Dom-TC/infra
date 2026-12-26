@@ -1,0 +1,69 @@
+---
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: check-added-large-files
+      - id: check-case-conflict
+      - id: check-executables-have-shebangs
+      - id: check-shebang-scripts-are-executable
+      - id: check-json
+      - id: check-merge-conflict
+      - id: check-toml
+      - id: check-yaml
+      - id: detect-aws-credentials
+        args:
+          - "--allow-missing-credentials"
+      - id: detect-private-key
+      - id: end-of-file-fixer
+      - id: fix-byte-order-marker
+      - id: mixed-line-ending
+        args: ["--fix=lf"]
+      - id: trailing-whitespace
+  # This mirror is archived, and autoupdate picks its v4 alpha: keep it on 3.1.0
+  - repo: https://github.com/pre-commit/mirrors-prettier
+    rev: v3.1.0
+    hooks:
+      - id: prettier
+  - repo: https://github.com/scop/pre-commit-shfmt
+    rev: v3.15.0-1
+    hooks:
+      - id: shfmt
+  - repo: https://github.com/shellcheck-py/shellcheck-py
+    rev: v0.12.0.1
+    hooks:
+      - id: shellcheck
+  - repo: https://github.com/hadolint/hadolint
+    rev: v2.17.0
+    hooks:
+      - id: hadolint-docker
+  - repo: https://github.com/crate-ci/typos
+    rev: v1.53.0
+    hooks:
+      - id: typos
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.30.0
+    hooks:
+      - id: gitleaks
+  - repo: https://github.com/adrienverge/yamllint.git
+    rev: v1.38.0
+    hooks:
+      - id: yamllint
+        args: [--strict]
+  - repo: local
+    hooks:
+      # SOPS adds a sops_mac line to every file it encrypts
+      - id: sops-encrypted
+        name: SOPS files are encrypted
+        language: pygrep
+        entry: "^sops_mac="
+        args: [--negate]
+        files: \.sops\.env$
+      # secrets.env is the decrypted copy bin/deploy makes on the server. A
+      # file named just .env is read by Compose itself, not passed to the
+      # container. config.env is fine: it holds ordinary settings.
+      - id: no-decrypted-secrets
+        name: No secrets.env or .env files
+        language: fail
+        entry: "Commit secrets.sops.env, not secrets.env or .env"
+        files: (^|/)(secrets|)\.env$

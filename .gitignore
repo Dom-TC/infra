@@ -1,0 +1,6 @@
+.DS_Store
+
+# Decrypted on the server by bin/deploy from secrets.sops.env
+secrets.env
+# Compose reads this itself; use config.env instead
+.env
