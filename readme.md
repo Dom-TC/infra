@@ -32,5 +32,45 @@ ssh -t root@<public-ip> bash bootstrap.sh <host> dom
 ```
 
 The script asks for a password for `dom` (remember to save it in 1Password) and the Tailscale auth key, created in 2.
-It finishes by printing the server's **age public key**, which you need in step 4.
+It finishes by printing the server's **age public key**, which you need in step 10.
 Once the repo is cloned, it deletes the copy you uploaded: use `/opt/infra/bin/bootstrap.sh` from then on.
+
+6. Confirm you can ssh into the server via tailscale with `ssh dom@<host>`.
+7. Confirm you can access sudo with `sudo -v`.
+8. Reboot the server
+9. Lockdown the server firewall `sudo bash /opt/infra/bin/bootstrap.sh lockdown`
+
+At this point you can only access the server via tailscale, and not SSH over the internet.
+
+10. Add the outputted public key to the `hosts/<host>/` rule in `.sops.yaml`, then re-encrypt its secrets.
+
+```bash
+find hosts/<host> -name '*.sops.env' -exec sops updatekeys -y {} \;
+git add .sops.yaml hosts/<host>
+git commit -m "Add <host> age key"
+git push
+```
+
+If this server **replaces** an old one, add `[skip ci]` to the commit message and follow
+"Replacing a server" before going further.
+
+### Manually trigger a deployment
+
+Deploys are triggered automatically on a push to the GitHub repo. To run it by hand, on the server:
+
+```bash
+sudo -u deploy /opt/infra/bin/deploy
+sudo docker ps
+```
+
+### Turn on backups
+
+Create a B2 bucket and key, and `hosts/<host>/backup.sops.env` (see `bin/backup.sh` for what goes
+in it). Once that's pushed, on the server:
+
+```bash
+sudo /opt/infra/bin/backup.sh install
+sudo systemctl start infra-backup
+sudo /opt/infra/bin/backup.sh restic snapshots
+```
+
