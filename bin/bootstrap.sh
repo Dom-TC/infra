@@ -32,6 +32,13 @@ SOPS_SHA256_amd64=e5bec3346a873ae91d871550f3e698c1aad962aff462a080e40f25fde17fef
 # shellcheck disable=SC2034
 SOPS_SHA256_arm64=53b0abacd38ef1b12a66d6c100956691b9cefce018d91f81e73ddf7438b94d77
 
+# Ubuntu's own age is too old to create post-quantum keys
+AGE_VERSION=v1.4.0
+# shellcheck disable=SC2034  # looked up by name in install_age
+AGE_SHA256_amd64=63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd
+# shellcheck disable=SC2034
+AGE_SHA256_arm64=2d6f8a8c3eb30f365103993601a71fce71e57eeccf6a4c43c42192f899eab436
+
 REPO_URL=https://github.com/Dom-TC/infra.git
 REPO_DIR=/opt/infra
 DEPLOY_SCRIPT=$REPO_DIR/bin/deploy
@@ -67,7 +74,7 @@ update_system() {
     die "no internet access: check DNS, and that the provider firewall allows outbound traffic"
   apt_get update
   apt_get full-upgrade
-  apt_get install ca-certificates curl git jq sudo openssh-server unattended-upgrades age zsh sqlite3 rsync
+  apt_get install ca-certificates curl git jq sudo openssh-server unattended-upgrades zsh sqlite3 rsync
 }
 
 set_identity() {
@@ -263,6 +270,20 @@ EOF
 
 # 6. SOPS and this server's age key -----------------------------------------
 
+install_age() {
+  step "Installing age $AGE_VERSION"
+  local sum_var="AGE_SHA256_$ARCH" tmp
+  if [[ $(/usr/local/bin/age-keygen --version 2>/dev/null) != "$AGE_VERSION" ]]; then
+    tmp=$(mktemp -d)
+    curl -fsSL -o "$tmp/age.tar.gz" \
+      "https://github.com/FiloSottile/age/releases/download/$AGE_VERSION/age-$AGE_VERSION-linux-$ARCH.tar.gz"
+    echo "${!sum_var}  $tmp/age.tar.gz" | sha256sum -c --status || die "age checksum mismatch"
+    tar -xzf "$tmp/age.tar.gz" -C "$tmp"
+    install -m 0755 "$tmp/age/age" "$tmp/age/age-keygen" /usr/local/bin/
+    rm -rf "$tmp"
+  fi
+}
+
 install_sops() {
   step "Installing SOPS $SOPS_VERSION"
   local sum_var="SOPS_SHA256_$ARCH" tmp
@@ -283,7 +304,7 @@ install_sops() {
   if [[ ! -s $AGE_KEY ]]; then
     (
       umask 077
-      age-keygen -o "$AGE_KEY" 2>/dev/null
+      age-keygen -pq -o "$AGE_KEY" 2>/dev/null
     )
   fi
   chown root:deploy "$AGE_KEY"
@@ -399,6 +420,7 @@ main() {
   install_tailscale
   configure_updates
   install_docker
+  install_age
   install_sops
   clone_repo
   summary
