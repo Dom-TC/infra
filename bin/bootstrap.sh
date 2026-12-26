@@ -55,6 +55,9 @@ update_system() {
   if command -v cloud-init >/dev/null; then
     cloud-init status --wait >/dev/null || true
   fi
+  # apt-get update only warns when it can't reach the mirrors, so check first
+  curl -fsS -m 10 -o /dev/null https://github.com ||
+    die "no internet access: check DNS, and that the provider firewall allows outbound traffic"
   apt_get update
   apt_get full-upgrade
   apt_get install ca-certificates curl git jq sudo openssh-server unattended-upgrades age zsh sqlite3 rsync
@@ -251,7 +254,10 @@ EOF
 install_sops() {
   step "Installing SOPS $SOPS_VERSION"
   local sum_var="SOPS_SHA256_$ARCH" tmp
-  if ! echo "${!sum_var}  /usr/local/bin/sops" | sha256sum -c --status 2>/dev/null; then
+  # Some sha256sum builds print "FAILED open or read" even with --status, so
+  # check the file is there first
+  if ! { [[ -x /usr/local/bin/sops ]] &&
+         echo "${!sum_var}  /usr/local/bin/sops" | sha256sum -c --status &>/dev/null; }; then
     tmp=$(mktemp)
     curl -fsSL -o "$tmp" \
       "https://github.com/getsops/sops/releases/download/$SOPS_VERSION/sops-$SOPS_VERSION.linux.$ARCH"
@@ -334,6 +340,18 @@ lockdown() {
   ufw status verbose
 }
 
+# Delete the copy that was scp'd over, so the repo's copy is the only one left
+# to run. Kept if the clone failed, since it's needed to run again. Bash holds
+# the file open, so removing it mid-run is safe.
+remove_self() {
+  [[ -z $CLONE_FAILED ]] || return 0
+  local self
+  self=$(realpath "${BASH_SOURCE[0]}")
+  [[ $self == "$REPO_DIR"/* ]] && return 0
+  rm -f "$self"
+  printf '\nRemoved %s; use %s/bin/bootstrap.sh from now on.\n' "$self" "$REPO_DIR"
+}
+
 CLONE_FAILED=""
 
 main() {
@@ -370,6 +388,7 @@ main() {
   install_sops
   clone_repo
   summary
+  remove_self
 }
 
 main "$@"
