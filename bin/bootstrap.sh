@@ -21,7 +21,9 @@
 set -euo pipefail
 
 TIMEZONE=Europe/London
-REBOOT_TIME=04:00
+# Automatic reboots happen at a random minute in this hour, picked on the
+# first run and kept after that, so servers don't all reboot together
+REBOOT_HOUR=04
 SWAP_SIZE=2G
 
 SOPS_VERSION=v3.13.3
@@ -36,6 +38,9 @@ DEPLOY_SCRIPT=$REPO_DIR/bin/deploy
 AGE_KEY=/etc/sops/age/keys.txt
 
 export DEBIAN_FRONTEND=noninteractive
+# needrestart repeats its report after every install; the summary says when a
+# reboot is needed instead
+export NEEDRESTART_SUSPEND=1
 
 step() { printf '\n==> %s\n' "$*"; }
 die()  { printf 'Error: %s\n' "$*" >&2; exit 1; }
@@ -101,6 +106,13 @@ create_users() {
     id "$user" &>/dev/null || useradd --create-home --shell /usr/bin/zsh "$user"
   done
   usermod -aG sudo "$ADMIN"
+
+  # An empty .zshrc stops zsh's first-login setup menu. These are expected to be replaced later by chezmoi for my dotfiles.
+  local home
+  for user in "$ADMIN" deploy ci; do
+    home=$(getent passwd "$user" | cut -d: -f6)
+    [[ -e $home/.zshrc ]] || install -m 0644 -o "$user" -g "$user" /dev/null "$home/.zshrc"
+  done
 
   if [[ $(passwd -S "$ADMIN" | awk '{print $2}') != P ]]; then
     echo "Choose a password for $ADMIN (for sudo and the recovery console):"
@@ -181,20 +193,24 @@ install_tailscale() {
 
 configure_updates() {
   step "Configuring automatic updates and reboots"
-  cat > /etc/apt/apt.conf.d/20auto-upgrades <<'EOF'
+  local conf=/etc/apt/apt.conf.d/52infra-upgrades
+  REBOOT_TIME=$(sed -n 's/.*Automatic-Reboot-Time "\([0-9:]*\)".*/\1/p' "$conf" 2>/dev/null || true)
+  if [[ -z $REBOOT_TIME ]]; then
+    REBOOT_TIME=$(printf '%02d:%02d' "$((10#$REBOOT_HOUR))" "$((RANDOM % 60))")
+  fi
+  cat >/etc/apt/apt.conf.d/20auto-upgrades <<'EOF'
 APT::Periodic::Update-Package-Lists "1";
 APT::Periodic::Unattended-Upgrade "1";
 EOF
   # Adds to Ubuntu's defaults in 50unattended-upgrades.
   # ${distro_codename} is filled in by unattended-upgrades, not by this script.
-  cat > /etc/apt/apt.conf.d/52infra-upgrades <<'EOF'
+  cat >"$conf" <<'EOF'
 Unattended-Upgrade::Allowed-Origins {
     "Docker:${distro_codename}";
 };
 Unattended-Upgrade::Automatic-Reboot "true";
 EOF
-  echo "Unattended-Upgrade::Automatic-Reboot-Time \"$REBOOT_TIME\";" \
-    >> /etc/apt/apt.conf.d/52infra-upgrades
+  echo "Unattended-Upgrade::Automatic-Reboot-Time \"$REBOOT_TIME\";" >>"$conf"
 }
 
 
@@ -301,6 +317,7 @@ summary() {
   cat <<EOF
 Host:            $HOST
 Tailscale IP:    $(tailscale ip -4)
+Reboots at:      $REBOOT_TIME, when an update needs one
 Age public key:  $(age-keygen -y "$AGE_KEY")
 
 Keep this session open. In another terminal, check you can get in with:
