@@ -25,6 +25,7 @@ repos:
     rev: v3.1.0
     hooks:
       - id: prettier
+        exclude: &secrets (^|/)\.sops\.yaml$|\.sops\.env$
   - repo: https://github.com/scop/pre-commit-shfmt
     rev: v3.15.0-1
     hooks:
@@ -40,7 +41,12 @@ repos:
   - repo: https://github.com/crate-ci/typos
     rev: v1.53.0
     hooks:
+      # Report only: by default it rewrites "typos" in place, and it changed
+      # letters inside the age keys in .sops.yaml. Keys and encrypted values
+      # are never checked.
       - id: typos
+        args: [--force-exclude]
+        exclude: *secrets
   - repo: https://github.com/gitleaks/gitleaks
     rev: v8.30.0
     hooks:
