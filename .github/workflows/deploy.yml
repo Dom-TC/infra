@@ -1,0 +1,99 @@
+---
+# Deploys to each server after the checks pass: joins the tailnet as
+# tag:github-ci, then runs bin/deploy over Tailscale SSH as the ci user.
+#
+# bin/deploy works out what changed since the last successful deploy, so
+# it's safe for GitHub to skip a queued run, and a failed stack is retried
+# by the next one.
+#
+# The logs are public: nothing here, or in bin/deploy, prints secrets.
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      stack:
+        description: >-
+          Redeploy just this stack, changed or not. Leave empty to deploy
+          whatever changed.
+        type: string
+        required: false
+
+permissions: {}
+
+# One deploy at a time. A newer push waits rather than cancelling one that
+# is halfway through.
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+jobs:
+  checks:
+    uses: ./.github/workflows/check.yml
+    permissions:
+      contents: read
+
+  deploy:
+    name: Deploy to ${{ matrix.host }}
+    needs: checks
+    runs-on: ubuntu-24.04
+    # bin/deploy may wait up to 15 minutes for another deploy's lock
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write # to log in to Tailscale without a stored secret
+    strategy:
+      # One server failing doesn't cancel the other
+      fail-fast: false
+      matrix:
+        # Add public once it exists
+        host: [internal]
+    env:
+      HOST: ${{ matrix.host }}
+      STACK: ${{ inputs.stack }}
+    steps:
+      # Actions in this job are pinned to a commit, not a version tag:
+      - name: Check out the repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # A named stack only lives on one server: skip the others
+      - name: Check the stack input
+        id: target
+        run: |
+          if [[ -z $STACK ]]; then
+            echo "deploy=true" >>"$GITHUB_OUTPUT"
+          elif [[ ! $STACK =~ ^[a-z0-9-]+$ ]]; then
+            echo "::error::Stack names may only use a-z, 0-9 and -"
+            exit 1
+          elif ! compgen -G "hosts/*/$STACK/compose.yaml" >/dev/null; then
+            echo "::error::There is no stack called $STACK on any server"
+            exit 1
+          elif [[ -f hosts/$HOST/$STACK/compose.yaml ]]; then
+            echo "deploy=true" >>"$GITHUB_OUTPUT"
+          else
+            echo "::notice::$STACK isn't on $HOST, so skipping it"
+            echo "deploy=false" >>"$GITHUB_OUTPUT"
+          fi
+
+      - name: Join the tailnet
+        if: steps.target.outputs.deploy == 'true'
+        uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4.4.0
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          audience: ${{ secrets.TS_AUDIENCE }}
+          tags: tag:github-ci
+          ping: ${{ matrix.host }}
+
+      # Tailscale SSH needs no key. The runner is new every time, so it
+      # can't already know the server's host key; the connection itself is
+      # authenticated by the tailnet.
+      - name: Run bin/deploy
+        if: steps.target.outputs.deploy == 'true'
+        run: |
+          ssh -T -o BatchMode=yes -o ConnectTimeout=30 \
+            -o StrictHostKeyChecking=accept-new \
+            "ci@$HOST" sudo -u deploy /opt/infra/bin/deploy ${STACK:+"$STACK"}
