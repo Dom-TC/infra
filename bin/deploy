@@ -1,0 +1,439 @@
+#!/usr/bin/env bash
+#
+# Deploy this host's Docker Compose stacks from the infra repo.
+#
+#   sudo -u deploy /opt/infra/bin/deploy                 changed stacks
+#   sudo -u deploy /opt/infra/bin/deploy <stack>...      redeploy these, changed or not
+#   sudo -u deploy /opt/infra/bin/deploy --dry-run       say what would happen
+#
+# CI runs it as: ssh ci@<host> sudo -u deploy /opt/infra/bin/deploy [stack]
+#
+# Each run updates the clone to origin/main, then deploys every stack in
+# hosts/<hostname>/ whose folder changed since its last successful deploy. That
+# commit is kept in refs/deployed/<stack>, and only moves when the stack
+# deploys cleanly, so a failed stack is tried again next run. One stack failing
+# doesn't stop the others.
+#
+# Its output ends up in public GitHub Actions logs, so it never prints secrets,
+# environment values or `docker compose config`.
+#
+# Exit codes: 0 all good, 1 a stack failed, 2 usage or setup error.
+
+set -euo pipefail
+
+BRANCH=main
+AGE_KEY_FILE=/etc/sops/age/keys.txt
+DEFAULT_WAIT=180  # seconds; a stack can set x-deploy: {wait-timeout: N}
+LOCK_WAIT=900     # seconds to wait for another deploy to finish
+PRUNE_AFTER=168h  # unused images and build cache older than this go
+REVPROXY=revproxy # the one service per host that reloads instead of restarting
+CADDYFILE=/etc/caddy/Caddyfile
+NAME_RE='^[a-z0-9-]+$'
+
+REPO_DIR=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)
+
+# Set by main and the functions it calls
+ARGS=()
+DRY_RUN=0
+REQUESTED=()
+HOST=""
+TARGET=""
+STACKS=()
+REVPROXY_STACK=""
+BROKEN=" "
+DEPLOYED=()
+FAILED=()
+STACK=""
+STACK_DIR=""
+
+say() { printf '%s\n' "$*"; }
+warn() { printf 'Warning: %s\n' "$*" >&2; }
+die() {
+  printf 'Error: %s\n' "$*" >&2
+  exit 2
+}
+
+usage() {
+  cat <<'EOF'
+Usage: deploy [--dry-run] [stack...]
+
+With no stacks, deploys every stack on this host that changed since it was
+last deployed. Naming stacks redeploys just those, changed or not.
+EOF
+}
+
+# Bash 3.2 (macOS, used by the tests) treats "${a[@]}" of an empty array as
+# unset under set -u, so arrays are counted before being expanded.
+contains() {
+  local item=$1
+  shift
+  local x
+  for x in "$@"; do
+    [[ $x == "$item" ]] && return 0
+  done
+  return 1
+}
+
+parse_args() {
+  local arg
+  for arg in "$@"; do
+    case $arg in
+      --dry-run) DRY_RUN=1 ;;
+      -h | --help)
+        usage
+        exit 0
+        ;;
+      -*) die "unknown option: $arg" ;;
+      *)
+        [[ $arg =~ $NAME_RE ]] || die "invalid stack name: $arg"
+        if [[ ${#REQUESTED[@]} -eq 0 ]] || ! contains "$arg" "${REQUESTED[@]}"; then
+          REQUESTED+=("$arg")
+        fi
+        ;;
+    esac
+  done
+}
+
+# One deploy at a time. After re-running itself, the new copy keeps the lock
+# it inherited, so it mustn't take it again.
+take_lock() {
+  [[ ${DEPLOY_REEXEC:-} == 1 ]] && return 0
+  exec 9>>"$REPO_DIR/.git/deploy.lock"
+  if ! flock -n 9; then
+    say "Waiting for another deploy to finish..."
+    flock -w "$LOCK_WAIT" 9 || die "another deploy held the lock for $((LOCK_WAIT / 60)) minutes"
+  fi
+}
+
+# Discards edits to tracked files on the server, on purpose. Ignored files,
+# such as secrets.env, are kept.
+update_repo() {
+  if [[ ${DEPLOY_REEXEC:-} == 1 ]]; then
+    TARGET=$(git rev-parse HEAD)
+    return 0
+  fi
+  GIT_TERMINAL_PROMPT=0 git fetch -q origin "$BRANCH" ||
+    die "could not fetch $BRANCH from origin"
+  TARGET=$(git rev-parse "origin/$BRANCH^{commit}")
+  [[ $DRY_RUN -eq 1 ]] && return 0
+
+  local old
+  old=$(git rev-parse HEAD)
+  git reset -q --hard "$TARGET" || die "could not reset the clone to origin/$BRANCH"
+
+  # The running copy is the old one: hand over to the new one, once
+  if ! git diff --quiet "$old" "$TARGET" -- bin/deploy; then
+    say "bin/deploy changed; running the new version"
+    export DEPLOY_REEXEC=1
+    if [[ ${#ARGS[@]} -gt 0 ]]; then
+      exec "$REPO_DIR/bin/deploy" "${ARGS[@]}"
+    fi
+    exec "$REPO_DIR/bin/deploy"
+  fi
+}
+
+find_host() {
+  HOST=$(hostname -s)
+  [[ $HOST =~ $NAME_RE ]] || die "unexpected hostname: $HOST"
+  git cat-file -e "$TARGET:hosts/$HOST" 2>/dev/null ||
+    die "there is no hosts/$HOST folder in the repo"
+}
+
+# Stacks are read from the target commit, so a dry run sees the same list
+find_stacks() {
+  local path name
+  while IFS= read -r path; do
+    name=${path##*/}
+    if [[ ! $name =~ $NAME_RE ]]; then
+      warn "skipping hosts/$HOST/$name: stack names may only use a-z, 0-9 and -"
+    elif ! git cat-file -e "$TARGET:$path/compose.yaml" 2>/dev/null; then
+      warn "skipping hosts/$HOST/$name: it has no compose.yaml"
+    else
+      STACKS+=("$name")
+    fi
+  done < <(git ls-tree -d --name-only "$TARGET" "hosts/$HOST/")
+}
+
+check_requested() {
+  [[ ${#REQUESTED[@]} -eq 0 ]] && return 0
+  local name
+  for name in "${REQUESTED[@]}"; do
+    if [[ ${#STACKS[@]} -eq 0 ]] || ! contains "$name" "${STACKS[@]}"; then
+      die "there is no stack called $name on $HOST"
+    fi
+  done
+}
+
+# Service names only: `config --services` prints no values
+service_names() {
+  local dir="hosts/$HOST/$1" project=$REPO_DIR
+  [[ -d $REPO_DIR/$dir ]] && project=$REPO_DIR/$dir
+  git show "$TARGET:$dir/compose.yaml" |
+    docker compose --project-directory "$project" -f - config --services 2>/dev/null
+}
+
+# There may be one revproxy per host. It's deployed last, so it reloads with
+# every other stack already up.
+find_revproxy() {
+  local name services
+  [[ ${#STACKS[@]} -eq 0 ]] && return 0
+  for name in "${STACKS[@]}"; do
+    if ! services=$(service_names "$name"); then
+      BROKEN+="$name "
+      continue
+    fi
+    if grep -qxF "$REVPROXY" <<<"$services"; then
+      [[ -z $REVPROXY_STACK ]] ||
+        die "both $REVPROXY_STACK and $name have a $REVPROXY service; a host may only have one"
+      REVPROXY_STACK=$name
+    fi
+  done
+}
+
+ordered_stacks() {
+  local name
+  [[ ${#STACKS[@]} -eq 0 ]] && return 0
+  for name in "${STACKS[@]}"; do
+    [[ $name == "$REVPROXY_STACK" ]] || say "$name"
+  done
+  [[ -z $REVPROXY_STACK ]] || say "$REVPROXY_STACK"
+}
+
+# Docker compose for the current stack
+compose() {
+  docker compose --project-directory "$REPO_DIR/$STACK_DIR" \
+    -f "$REPO_DIR/$STACK_DIR/compose.yaml" "$@"
+}
+
+fail_stack() {
+  say "  FAILED: $*"
+  FAILED+=("$STACK")
+}
+
+# Decrypted next to the encrypted file, which Compose reads as an env_file.
+# Written to a temporary file first, so a failed decrypt leaves the old one.
+decrypt_secrets() {
+  local dir=$REPO_DIR/$STACK_DIR tmp
+  rm -f "$dir"/.secrets.env.*
+  if [[ ! -f $dir/secrets.sops.env ]]; then
+    rm -f "$dir/secrets.env"
+    return 0
+  fi
+  tmp=$(mktemp "$dir/.secrets.env.XXXXXX") || return 1
+  chmod 600 "$tmp"
+  if ! SOPS_AGE_KEY_FILE=$AGE_KEY_FILE sops decrypt --input-type dotenv \
+    --output-type dotenv "$dir/secrets.sops.env" >"$tmp" 2>/dev/null; then
+    rm -f "$tmp"
+    return 1
+  fi
+  mv -f "$tmp" "$dir/secrets.env"
+}
+
+# Bind mounts that don't exist would be created by Docker, owned by root
+missing_mounts() {
+  local json=$1 path
+  while IFS= read -r path; do
+    [[ -n $path && ! -e $path ]] && say "$path"
+  done < <(printf '%s' "$json" | jq -r '.services[]?.volumes[]? | select(.type == "bind") | .source')
+  return 0
+}
+
+wait_timeout() {
+  local json=$1 t
+  t=$(printf '%s' "$json" | jq -r '."x-deploy"."wait-timeout" // empty')
+  if [[ -z $t ]]; then
+    say "$DEFAULT_WAIT"
+  elif [[ $t =~ ^[0-9]+$ ]]; then
+    say "$t"
+  else
+    warn "$STACK: x-deploy.wait-timeout isn't a number of seconds; using $DEFAULT_WAIT"
+    say "$DEFAULT_WAIT"
+  fi
+}
+
+# Every step is checked by hand: set -e doesn't apply inside a function called
+# from an if. Errors are described in our own words, as command output could
+# include values.
+deploy_stack() {
+  local recreate=$1 json missing timeout services up
+  say "  decrypting secrets"
+  if ! decrypt_secrets; then
+    fail_stack "could not decrypt secrets.sops.env; check this host's key is in .sops.yaml"
+    return 1
+  fi
+
+  # Holds resolved values: only ever piped to jq, never printed or put in a
+  # here-string, which Bash may write to a temporary file
+  if ! json=$(compose config --format json 2>/dev/null); then
+    fail_stack "compose.yaml is invalid; on the server, check it with: docker compose config --quiet"
+    return 1
+  fi
+
+  missing=$(missing_mounts "$json")
+  if [[ -n $missing ]]; then
+    fail_stack "these folders must exist, owned by the container's user, before it starts: $(tr '\n' ' ' <<<"$missing")"
+    return 1
+  fi
+  timeout=$(wait_timeout "$json")
+
+  say "  pulling images"
+  if ! compose pull --quiet --ignore-buildable; then
+    fail_stack "could not pull the images; the old containers are still running"
+    return 1
+  fi
+
+  if printf '%s' "$json" | jq -e 'any(.services[]?; has("build"))' >/dev/null; then
+    say "  building images"
+    if ! compose build --quiet; then
+      fail_stack "the build failed; the old containers are still running"
+      return 1
+    fi
+  fi
+
+  services=$(compose --profile migrate config --services 2>/dev/null) || services=""
+  if grep -qxF migrate <<<"$services"; then
+    say "  running migrations"
+    if ! compose --profile migrate run --rm -T migrate; then
+      fail_stack "the migration failed; the old containers are still running"
+      return 1
+    fi
+  fi
+
+  up=(up -d --wait --wait-timeout "$timeout" --remove-orphans)
+  [[ $recreate -eq 1 ]] && up+=(--force-recreate)
+  if [[ $recreate -eq 1 ]]; then
+    say "  starting containers, recreating every one"
+  else
+    say "  starting containers"
+  fi
+  if ! compose "${up[@]}"; then
+    fail_stack "the containers didn't all start and become healthy within ${timeout}s"
+    return 1
+  fi
+
+  if [[ $STACK == "$REVPROXY_STACK" ]]; then
+    say "  reloading Caddy"
+    if ! compose exec -T "$REVPROXY" caddy reload --config "$CADDYFILE" >/dev/null 2>&1; then
+      fail_stack "Caddy rejected the config, so the old one is still serving; on the server, check it with: docker compose exec $REVPROXY caddy validate --config $CADDYFILE"
+      return 1
+    fi
+  fi
+
+  git update-ref "refs/deployed/$STACK" "$TARGET"
+  DEPLOYED+=("$STACK")
+  say "  ok"
+}
+
+# Works out whether a stack needs deploying, prints why, and deploys it.
+# Mounted config isn't seen by Compose, so a change in config/ recreates the
+# stack. The revproxy reloads instead, which it does on every deploy.
+consider_stack() {
+  local ref="refs/deployed/$STACK" reason changed="" recreate=0 file
+
+  if [[ ${#REQUESTED[@]} -gt 0 ]]; then
+    contains "$STACK" "${REQUESTED[@]}" || return 0
+    reason="redeploy requested"
+    recreate=1
+  elif ! git rev-parse -q --verify "$ref^{commit}" >/dev/null; then
+    reason="not deployed before"
+  else
+    changed=$(git diff --name-only "$ref" "$TARGET" -- "$STACK_DIR/")
+    [[ -n $changed ]] || return 0
+    reason="changed since $(git rev-parse --short "$ref")"
+    grep -q "^$STACK_DIR/config/" <<<"$changed" && recreate=1
+  fi
+  [[ $STACK == "$REVPROXY_STACK" ]] && recreate=0
+
+  say ""
+  say "==> $STACK: $reason"
+  if [[ -n $changed ]]; then
+    while IFS= read -r file; do say "    ${file#"$STACK_DIR"/}"; done <<<"$changed"
+  fi
+
+  if [[ $BROKEN == *" $STACK "* ]]; then
+    fail_stack "compose.yaml is invalid; on the server, check it with: docker compose config --quiet"
+    return 0
+  fi
+  if [[ $DRY_RUN -eq 1 ]]; then
+    if [[ $STACK == "$REVPROXY_STACK" ]]; then
+      say "  would deploy, then reload Caddy"
+    elif [[ $recreate -eq 1 ]]; then
+      say "  would deploy, recreating every container"
+    else
+      say "  would deploy"
+    fi
+    return 0
+  fi
+  deploy_stack "$recreate" || true
+}
+
+ensure_edge_network() {
+  docker network inspect edge >/dev/null 2>&1 && return 0
+  say "Creating the edge network"
+  docker network create edge >/dev/null 2>&1 || die "could not create the edge network"
+}
+
+prune() {
+  if docker image prune -af --filter "until=$PRUNE_AFTER" >/dev/null 2>&1 &&
+    docker builder prune -f --filter "until=$PRUNE_AFTER" >/dev/null 2>&1; then
+    say "Removed unused images and build cache older than $PRUNE_AFTER"
+  else
+    warn "could not remove old images; check the free disk space"
+  fi
+}
+
+join() {
+  local IFS=,
+  if [[ $# -eq 0 ]]; then say "none"; else say "$*"; fi
+}
+
+summary() {
+  local deployed failed
+  if [[ ${#DEPLOYED[@]} -gt 0 ]]; then deployed=$(join "${DEPLOYED[@]}"); else deployed=none; fi
+  if [[ ${#FAILED[@]} -gt 0 ]]; then failed=$(join "${FAILED[@]}"); else failed=none; fi
+
+  say ""
+  say "Deployed: $deployed"
+  say "Failed:   $failed"
+  logger -t deploy -- "host=$HOST commit=$(git rev-parse --short "$TARGET") deployed=$deployed failed=$failed" 2>/dev/null || true
+  [[ ${#FAILED[@]} -eq 0 ]]
+}
+
+main() {
+  if [[ $# -gt 0 ]]; then ARGS=("$@"); fi
+  parse_args "$@"
+  cd "$REPO_DIR"
+
+  take_lock
+  update_repo
+  find_host
+  find_stacks
+  check_requested
+  find_revproxy
+
+  say "==> $HOST at $(git rev-parse --short "$TARGET")"
+  [[ $DRY_RUN -eq 1 ]] && say "Dry run: nothing will change"
+  [[ $DRY_RUN -eq 1 ]] || ensure_edge_network
+
+  # The list comes in on fd 3, and each stack gets /dev/null as stdin, so
+  # nothing a stack runs can read the rest of the list
+  local name
+  while IFS= read -r name <&3; do
+    [[ -n $name ]] || continue
+    STACK=$name
+    STACK_DIR="hosts/$HOST/$name"
+    consider_stack </dev/null
+  done 3< <(ordered_stacks)
+
+  if [[ $DRY_RUN -eq 1 ]]; then
+    exit 0
+  fi
+  if [[ ${#DEPLOYED[@]} -eq 0 && ${#FAILED[@]} -eq 0 ]]; then
+    say ""
+    say "Nothing to deploy"
+  fi
+  prune
+  summary || exit 1
+}
+
+main "$@"
