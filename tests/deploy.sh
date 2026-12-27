@@ -516,6 +516,22 @@ waits_for_the_lock() {
   ref_is_head alpha
 }
 
+# Files can't be given to another user without root, so a fake id makes
+# every file look like someone else's
+wrong_owner() {
+  cat >"$FAKE/id" <<'FAKE'
+#!/usr/bin/env bash
+if [[ $1 == -un ]]; then echo nobody-here; else echo 99999; fi
+FAKE
+  chmod +x "$FAKE/id"
+  deploy
+  rc_is 2
+  says "aren't owned by nobody-here"
+  says "sudo chown -R nobody-here:nobody-here"
+  not_called "compose"
+  no_ref alpha
+}
+
 no_secret_in_any_output() {
   deploy
   no_secret_leaked
@@ -532,7 +548,7 @@ main() {
     failure_does_not_stop_others forced_redeploy bad_arguments unknown_host \
     revproxy_reloads_and_goes_last two_revproxies migration missing_key secrets_file \
     missing_mount invalid_compose build_and_timeout bad_timeout server_edits_are_discarded \
-    dry_run updates_itself_once waits_for_the_lock no_secret_in_any_output; do
+    dry_run updates_itself_once waits_for_the_lock wrong_owner no_secret_in_any_output; do
     printf '%s\n' "$c"
     run_case "$c"
   done

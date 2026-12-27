@@ -105,6 +105,21 @@ take_lock() {
   fi
 }
 
+# Git as root (sudo git pull, rather than sudo -u deploy) leaves files in the
+# clone that deploy can't write, so a later fetch fails at random. Say so
+# plainly instead.
+check_ownership() {
+  local uid user count first
+  uid=$(id -u)
+  user=$(id -un)
+  # find exits non-zero if it meets a folder it can't read, which is itself
+  # a sign of the problem, so its errors mustn't stop the script here
+  count=$({ find "$REPO_DIR" ! -uid "$uid" 2>/dev/null || true; } | wc -l | tr -d ' ')
+  [[ $count -eq 0 ]] && return 0
+  first=$({ find "$REPO_DIR" ! -uid "$uid" -print -quit 2>/dev/null || true; })
+  die "$count files in $REPO_DIR aren't owned by $user, such as ${first#"$REPO_DIR"/}. Fix it with: sudo chown -R $user:$user $REPO_DIR"
+}
+
 # Discards edits to tracked files on the server, on purpose. Ignored files,
 # such as secrets.env, are kept.
 update_repo() {
@@ -405,6 +420,7 @@ main() {
   cd "$REPO_DIR"
 
   take_lock
+  check_ownership
   update_repo
   find_host
   find_stacks
