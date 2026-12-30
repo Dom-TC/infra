@@ -4,3 +4,10 @@
 secrets.env
 # Compose reads this itself; use config.env instead
 .env
+# Left behind if a decrypt is interrupted
+.secrets.env.*
+
+# Private notes, not for the public repo
+TODO.txt
+MIGRATION.md
+deploy-brief.md

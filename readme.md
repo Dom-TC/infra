@@ -54,6 +54,8 @@ git push
 If this server **replaces** an old one, add `[skip ci]` to the commit message and follow
 "Replacing a server" before going further.
 
+At this point is is strongly encourraged to test the encryption keys.
+
 ### Manually trigger a deployment
 
 Deploys are triggered automatically on a push to the GitHub repo. To run it by hand, on the server:
@@ -74,3 +76,35 @@ sudo systemctl start infra-backup
 sudo /opt/infra/bin/backup.sh restic snapshots
 ```
 
+### Testing encryption keys
+
+A `bin/test-keys.sh` script is included to test the provided encryption keys.
+
+For each `<host>` in `hosts/`, the script will encrypt a `key-test.sops.env` file and confirm that it can be unencrypted on both the local machine, and the host.
+The script connects to servers using the name of the <host> over Tailscale SSH.
+
+### Installing Dotfiles
+
+Bootstrap doesn't install any dotfiles (although it provides an empty `.zshrc` file to avoid warnings when logging in).
+My dotfiles are managed by Chezmoi and are [available here](https://github.com/Dom-TC/dotfiles)
+
+```bash
+cd ~
+export DF_NON_INTERACTIVE=1 DF_SERVER=1 DF_PERSONAL_EMAIL=<email>
+sh -c "$(curl -fsLS get.chezmoi.io)" -- init --apply dom-tc
+```
+
+### Replacing a server
+
+Restore the data **before** the first deploy, or services will start empty. Shut the old server down
+first: two copies of a service must never run from the same Tailscale state.
+
+After step 10 on the new server:
+
+```bash
+sudo -u deploy git -C /opt/infra pull
+sudo /opt/infra/bin/backup.sh install
+sudo /opt/infra/bin/backup.sh restic restore latest --host <host> --target / --include /srv
+```
+
+For services with a database, replace the live database with the copy in `/srv/<stack>/dumps`.

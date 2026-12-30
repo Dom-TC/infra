@@ -6,3 +6,9 @@ rules:
     # Only check values for truthiness.
     # Fixes errors with github actions 'on' field.
     check-keys: false
+  line-length:
+    # Matches printWidth in .prettierrc.yaml
+    max: 88
+  comments:
+    # Prettier puts one space before a comment
+    min-spaces-from-content: 1
