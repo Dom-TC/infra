@@ -53,5 +53,5 @@ link.djtc.me {
 # Homebox: add once its container has joined the tailnet and has an IP.
 # homebox.djtc.me {
 # 	import cloudflare
-# 	reverse_proxy http://<homebox Tailscale IP>:7745
+# 	reverse_proxy http://<homebox Tailscale IP>
 # }

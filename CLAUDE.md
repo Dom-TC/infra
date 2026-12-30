@@ -82,6 +82,9 @@ Each has its own Tailscale container, with the app using `network_mode: service:
 - `TS_AUTH_ONCE: "true"`, `TS_USERSPACE: "false"`, `/dev/net/tun` and `net_admin`.
 - `TS_EXTRA_ARGS: --advertise-tags=tag:service`, or the tags it needs.
 - Only `TS_AUTHKEY` is secret. The rest goes in the compose file.
+- Listen on port 80 wherever possible, so the Tailscale policy needs no extra ports. Use the app's
+  own port setting, and check its healthcheck follows. `ports:` doesn't help: Caddy connects to the
+  sidecar's Tailscale IP, not the server. If the app's port is fixed, say so in a comment.
 
 ### File ownership
 
