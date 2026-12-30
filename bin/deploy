@@ -28,6 +28,8 @@ LOCK_WAIT=900     # seconds to wait for another deploy to finish
 PRUNE_AFTER=168h  # unused images and build cache older than this go
 REVPROXY=revproxy # the one service per host that reloads instead of restarting
 CADDYFILE=/etc/caddy/Caddyfile
+SRV_DIR=/srv                # stack data lives in $SRV_DIR/<stack>
+HELPER_IMAGE=busybox:1.38.0 # creates missing data folders, as root
 NAME_RE='^[a-z0-9-]+$'
 
 REPO_DIR=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)
@@ -245,6 +247,47 @@ decrypt_secrets() {
 }
 
 # Bind mounts that don't exist would be created by Docker, owned by root
+# Creates each missing bind-mount folder under /srv/<stack>, owned by its
+# service's numeric user: (root when it has none), mode 750. Folders that
+# exist are never touched. Docker would create them itself, but owned by root,
+# which a non-root container can't write to. deploy can't write to /srv, so a
+# throwaway container does it. Anything else missing is left for
+# missing_mounts to report.
+create_folders() {
+  local json=$1 service user path rel owner
+  # Fields are split on \x1f, not tabs: Bash merges runs of tabs, which
+  # would lose an empty user
+  while IFS=$'\x1f' read -r service user path; do
+    [[ -e $path ]] && continue
+    rel=${path#"$SRV_DIR/$STACK/"}
+    [[ $rel != "$path" && $rel =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$ ]] || continue
+    [[ /$rel/ != */../* && /$rel/ != */./* ]] || continue
+
+    if [[ -z $user ]]; then
+      owner=0:0
+    elif [[ $user =~ ^[0-9]+$ ]]; then
+      owner=$user:$user
+    elif [[ $user =~ ^[0-9]+:[0-9]+$ ]]; then
+      owner=$user
+    else
+      fail_stack "$service's user: must be a numeric ID, such as \"10001:10001\", so its folders can be created"
+      return 1
+    fi
+
+    say "  creating $path, owned by $owner"
+    # shellcheck disable=SC2016  # expanded by sh in the container
+    if ! docker run --rm --network none -v "$SRV_DIR/$STACK:/target" "$HELPER_IMAGE" \
+      sh -c 'mkdir -p "$(dirname "$1")" && mkdir "$1" && chown "$2" "$1" && chmod 750 "$1"' \
+      sh "/target/$rel" "$owner" >/dev/null 2>&1; then
+      fail_stack "could not create $path"
+      return 1
+    fi
+  done < <(printf '%s' "$json" | jq -r '.services | to_entries[] | .key as $s
+    | (.value.user // "") as $u | .value.volumes[]? | select(.type == "bind")
+    | [$s, $u, .source] | join("\u001f")')
+  return 0
+}
+
 missing_mounts() {
   local json=$1 path
   while IFS= read -r path; do
@@ -284,9 +327,10 @@ deploy_stack() {
     return 1
   fi
 
+  create_folders "$json" || return 1
   missing=$(missing_mounts "$json")
   if [[ -n $missing ]]; then
-    fail_stack "these folders must exist, owned by the container's user, before it starts: $(tr '\n' ' ' <<<"$missing")"
+    fail_stack "these paths must exist before it starts: $(tr '\n' ' ' <<<"$missing")"
     return 1
   fi
   timeout=$(wait_timeout "$json")

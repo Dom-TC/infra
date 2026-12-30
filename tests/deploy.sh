@@ -59,6 +59,20 @@ case "$1 $2" in
   "network create") log "network create $3"; touch "$STATE/edge"; exit 0 ;;
   "image prune" | "builder prune") log "$*"; exit 0 ;;
 esac
+# docker run ... -v <stack dir>:/target <image> sh -c <script> sh /target/<rel> <owner>
+if [[ $1 == run ]]; then
+  src=""
+  while [[ $# -gt 0 ]]; do
+    [[ $1 == -v ]] && src=${2%%:*}
+    [[ $1 == sh && $2 == -c ]] && break
+    shift
+  done
+  rel=${5#/target/} owner=$6
+  [[ " ${FAKE_FAIL:-} " == *" run:${src##*/} "* ]] && exit 1
+  mkdir -p "$src/$rel"
+  log "folder $src/$rel $owner"
+  exit 0
+fi
 [[ $1 == compose ]] || { echo "fake docker: unexpected: $*" >&2; exit 99; }
 shift
 
@@ -93,12 +107,14 @@ if [[ $cmd == config ]]; then
   secret=""
   [[ -f $project/secrets.env ]] && secret=$(cat "$project/secrets.env")
   binds=$(grep -oE -- '- "?/[^:"]+:' <<<"$content" | sed -E 's/^- "?//; s/:$//' | jq -R . | jq -s .)
+  user=$(sed -nE 's/^ +user: "?([^"]*)"?$/\1/p' <<<"$content" | head -1)
   timeout=$(grep -oE 'wait-timeout: [0-9a-z]+' <<<"$content" | awk '{print $2}')
-  jq -n --argjson binds "$binds" --arg secret "$secret" --arg timeout "$timeout" \
+  jq -n --argjson binds "$binds" --arg secret "$secret" --arg timeout "$timeout" --arg user "$user" \
     --argjson build "$(grep -qE '^ +build:' <<<"$content" && echo true || echo false)" '
     {services: {app: ({volumes: [$binds[] | {type: "bind", source: .}],
                        environment: {TOKEN: $secret}}
-                      + (if $build then {build: {context: "."}} else {} end))}}
+                      + (if $build then {build: {context: "."}} else {} end)
+                      + (if $user != "" then {user: $user} else {} end))}}
     + (if $timeout != "" then {"x-deploy": {"wait-timeout": (if ($timeout | test("^[0-9]+$")) then ($timeout | tonumber) else $timeout end)}} else {} end)'
   exit 0
 fi
@@ -125,7 +141,9 @@ setup() {
   git init -q --bare -b main "$ORIGIN"
   git clone -q "$ORIGIN" "$DEV" 2>/dev/null
   mkdir -p "$DEV/bin"
-  cp "$SCRIPT" "$DEV/bin/deploy"
+  # Data lives under $T/srv instead of /srv
+  sed "s|^SRV_DIR=/srv |SRV_DIR=$T/srv |" "$SCRIPT" >"$DEV/bin/deploy"
+  chmod +x "$DEV/bin/deploy"
   cp "$(dirname "$SCRIPT")/../.gitignore" "$DEV/.gitignore"
 
   stack alpha <<EOF
@@ -414,13 +432,81 @@ secrets_file() {
   if [[ ! -e $f ]]; then ok; else bad "secrets.env wasn't removed with secrets.sops.env"; fi
 }
 
-missing_mount() {
+creates_missing_folders() {
   rmdir "$T/srv/alpha/data"
   deploy
+  rc_is 0
+  says "creating $T/srv/alpha/data, owned by 0:0"
+  called "folder $T/srv/alpha/data 0:0"
+  if [[ -d $T/srv/alpha/data ]]; then ok; else bad "the folder wasn't created"; fi
+  not_called "folder $T/srv/beta"
+  ref_is_head alpha
+}
+
+folder_owner_from_user() {
+  stack gamma <<EOF
+name: gamma
+services:
+  app:
+    image: example/gamma:1
+    user: "10001:10001"
+    volumes:
+      - $T/srv/gamma/caddy/data:/data
+EOF
+  commit "gamma"
+  deploy
+  rc_is 0
+  called "folder $T/srv/gamma/caddy/data 10001:10001"
+  ref_is_head gamma
+}
+
+user_must_be_numeric() {
+  stack gamma <<EOF
+name: gamma
+services:
+  app:
+    image: example/gamma:1
+    user: nobody
+    volumes:
+      - $T/srv/gamma/data:/data
+EOF
+  commit "gamma"
+  deploy
   rc_is 1
-  says "these folders must exist"
-  says "$T/srv/alpha/data"
+  says "must be a numeric ID"
+  not_called "folder $T/"
+  not_called "compose gamma up"
+  ref_is_head alpha
+}
+
+folder_creation_fails() {
+  rmdir "$T/srv/alpha/data"
+  FAKE_FAIL="run:alpha" deploy
+  rc_is 1
+  says "could not create $T/srv/alpha/data"
   not_called "compose alpha pull"
+  no_ref alpha
+  ref_is_head beta
+}
+
+# Only folders inside the stack's own /srv/<stack> are created
+missing_mount() {
+  stack gamma <<EOF
+name: gamma
+services:
+  app:
+    image: example/gamma:1
+    volumes:
+      - $T/elsewhere/data:/data
+      - $T/srv/gamma/../alpha/x:/x
+EOF
+  commit "gamma"
+  deploy
+  rc_is 1
+  says "these paths must exist before it starts"
+  says "$T/elsewhere/data"
+  not_called "folder $T/"
+  not_called "compose gamma pull"
   ref_is_head beta
 }
 
@@ -547,6 +633,7 @@ main() {
     config_change_recreates env_change_does_not_recreate failure_is_retried \
     failure_does_not_stop_others forced_redeploy bad_arguments unknown_host \
     revproxy_reloads_and_goes_last two_revproxies migration missing_key secrets_file \
+    creates_missing_folders folder_owner_from_user user_must_be_numeric folder_creation_fails \
     missing_mount invalid_compose build_and_timeout bad_timeout server_edits_are_discarded \
     dry_run updates_itself_once waits_for_the_lock wrong_owner no_secret_in_any_output; do
     printf '%s\n' "$c"
