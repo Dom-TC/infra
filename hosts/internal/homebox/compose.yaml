@@ -1,0 +1,53 @@
+---
+# Homebox, a home inventory. Private: reached at homebox.djtc.me through the
+# internal reverse proxy, which connects over the tailnet as tag:revproxy.
+name: homebox
+
+services:
+  homebox-tailscale:
+    image: tailscale/tailscale:v1.104.7
+    hostname: homebox
+    env_file: secrets.env # TS_AUTHKEY, only used for the first login
+    environment:
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_AUTH_ONCE: "true"
+      TS_USERSPACE: "false"
+      TS_EXTRA_ARGS: --advertise-tags=tag:service
+      # Wait for the tailnet instead of exiting after 60 seconds, which
+      # would leave Homebox without a network
+      TS_BOOT_TIMEOUT: 24h
+      TS_ENABLE_HEALTH_CHECK: "true"
+      TS_LOCAL_ADDR_PORT: 127.0.0.1:41234
+    volumes:
+      - /srv/homebox/tailscale:/var/lib/tailscale
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    cap_add:
+      - net_admin
+    healthcheck:
+      # Healthy once Tailscale has a tailnet IP
+      test: [CMD, wget, -q, --spider, http://127.0.0.1:41234/healthz]
+      interval: 1m
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    restart: unless-stopped
+
+  homebox:
+    image: ghcr.io/sysadminsmedia/homebox:0.27.1-rootless
+    # The rootless image runs as any user. Ours, rather than its 65532, keeps
+    # IDs in one sequence across both servers
+    user: "10002:10002"
+    network_mode: service:homebox-tailscale
+    env_file: secrets.env # HBOX_AUTH_API_KEY_PEPPER
+    environment:
+      # Caddy is in front, so take the client's address from X-Forwarded-For
+      HBOX_OPTIONS_TRUST_PROXY: "true"
+    volumes:
+      - /srv/homebox/data:/data
+    depends_on:
+      homebox-tailscale:
+        condition: service_healthy
+        restart: true # it uses the sidecar's network, so follow its restarts
+    # Healthcheck: defined by the image (wget against /api/v1/status on 7745)
+    restart: unless-stopped

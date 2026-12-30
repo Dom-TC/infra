@@ -1,0 +1,66 @@
+---
+# Internal reverse proxy: Caddy serving *.djtc.me to the tailnet, in front of
+# private services. Caddy shares the Tailscale container's network, so it
+# reaches the tailnet as tag:revproxy and isn't published on the server.
+#
+# DNS for djtc.me and *.djtc.me points at this device's Tailscale IP. If it
+# ever joins as a new device, set its IP back in the admin console, or update
+# DNS.
+name: revproxy
+
+services:
+  revproxy-tailscale:
+    image: tailscale/tailscale:v1.104.7
+    hostname: revproxy
+    env_file: secrets.env # TS_AUTHKEY, only used for the first login
+    environment:
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_AUTH_ONCE: "true"
+      # Real interface, so Caddy's traffic comes from this device's
+      # tag:revproxy rather than the server's tag:server
+      TS_USERSPACE: "false"
+      TS_EXTRA_ARGS: --advertise-tags=tag:revproxy
+      # Wait for the tailnet instead of exiting after 60 seconds, which
+      # would leave Caddy without a network
+      TS_BOOT_TIMEOUT: 24h
+      TS_ENABLE_HEALTH_CHECK: "true"
+      TS_LOCAL_ADDR_PORT: 127.0.0.1:41234
+    volumes:
+      - /srv/revproxy/tailscale:/var/lib/tailscale
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    cap_add:
+      - net_admin
+    # Docker's default, spelled out: Caddy listens on 80 and 443 as a
+    # non-root user in this network namespace
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: 0
+    healthcheck:
+      # Healthy once Tailscale has a tailnet IP
+      test: [CMD, wget, -q, --spider, http://127.0.0.1:41234/healthz]
+      interval: 1m
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    restart: unless-stopped
+
+  revproxy:
+    build: .
+    user: "10001:10001"
+    network_mode: service:revproxy-tailscale
+    env_file: secrets.env # CLOUDFLARE_API, for DNS challenges
+    volumes:
+      - ./config:/etc/caddy:ro
+      - /srv/revproxy/data:/data # certificates
+      - /srv/revproxy/config:/config # Caddy's autosaved config
+    depends_on:
+      revproxy-tailscale:
+        condition: service_healthy
+        restart: true # it uses the sidecar's network, so follow its restarts
+    healthcheck:
+      test: [CMD, wget, -q, -O, /dev/null, http://127.0.0.1:2019/config/]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    restart: unless-stopped
