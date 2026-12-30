@@ -50,8 +50,7 @@ link.djtc.me {
 	}
 }
 
-# Homebox: add once its container has joined the tailnet and has an IP.
-# homebox.djtc.me {
-# 	import cloudflare
-# 	reverse_proxy http://<homebox Tailscale IP>
-# }
+inventory.djtc.me {
+	import cloudflare
+	respond "Update Caddyfile with Homebox Tailscale IP!"
+}
