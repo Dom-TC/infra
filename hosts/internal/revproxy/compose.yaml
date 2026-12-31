@@ -31,10 +31,6 @@ services:
       - /dev/net/tun:/dev/net/tun
     cap_add:
       - net_admin
-    # Docker's default, spelled out: Caddy listens on 80 and 443 as a
-    # non-root user in this network namespace
-    sysctls:
-      net.ipv4.ip_unprivileged_port_start: 0
     healthcheck:
       # Healthy once Tailscale has a tailnet IP
       test: [CMD, wget, -q, --spider, http://127.0.0.1:41234/healthz]

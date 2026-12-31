@@ -58,3 +58,8 @@ inventory.djtc.me {
 		header_up X-Forwarded-For {remote_host}
 	}
 }
+
+idp.djtc.me {
+	import cloudflare
+	redir https://idp.tail2b4baf.ts.net{uri}
+}
