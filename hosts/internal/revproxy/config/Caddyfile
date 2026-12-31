@@ -1,0 +1,56 @@
+# Internal reverse proxy for *.djtc.me, reachable only over Tailscale.
+# DNS for djtc.me and *.djtc.me points at this container's Tailscale IP.
+#
+# bin/deploy reloads this file instead of restarting Caddy. A config Caddy
+# rejects fails the deploy, and the old config keeps serving.
+
+(cloudflare) {
+	tls {
+		dns cloudflare {$CLOUDFLARE_API}
+	}
+}
+
+test.djtc.me {
+	import cloudflare
+	respond "Hello, world!"
+}
+
+pi.djtc.me {
+	import cloudflare
+
+	@rootPath {
+		path /
+	}
+	redir @rootPath /admin
+
+	reverse_proxy http://100.124.98.86 {
+		header_up Host {host}
+		header_up X-Real-IP {remote_host}
+		header_up X-Forwarded-For {remote_host}
+	}
+}
+
+libdb.djtc.me {
+	import cloudflare
+
+	reverse_proxy http://100.119.25.123:8000 {
+		header_up Host {host}
+		header_up X-Real-IP {remote_host}
+		header_up X-Forwarded-For {remote_host}
+	}
+}
+
+link.djtc.me {
+	import cloudflare
+
+	reverse_proxy http://100.120.46.65:3000 {
+		header_up Host {host}
+		header_up X-Real-IP {remote_host}
+		header_up X-Forwarded-For {remote_host}
+	}
+}
+
+inventory.djtc.me {
+	import cloudflare
+	respond "Update Caddyfile with Homebox Tailscale IP!"
+}

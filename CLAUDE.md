@@ -77,19 +77,27 @@ There are no per-service users on the server.
 
 Each has its own Tailscale container, with the app using `network_mode: service:tailscale`:
 
+- Name the services `<service>` and `<service>-tailscale`.
 - State in `/srv/<stack>/tailscale`. **Never run two copies from the same state.**
 - `TS_AUTH_ONCE: "true"`, `TS_USERSPACE: "false"`, `/dev/net/tun` and `net_admin`.
 - `TS_EXTRA_ARGS: --advertise-tags=tag:service`, or the tags it needs.
 - Only `TS_AUTHKEY` is secret. The rest goes in the compose file.
+- Listen on port 80 wherever possible, so the Tailscale policy needs no extra ports. Use the app's
+  own port setting, and check its healthcheck follows. `ports:` doesn't help: Caddy connects to the
+  sidecar's Tailscale IP, not the server. If the app's port is fixed, say so in a comment.
 
 ### File ownership
 
-- `/srv/<stack>` belongs to root. Folders inside belong to the container's numeric user ID, and must
-  exist before the first start. No matching user is needed on the server.
-- Own images run as a fixed, non-root ID, set in the Dockerfile and repeated as `user:` in the
-  compose file. IDs start at 10001, are never reused, and are unique across both servers. Find the
-  highest with `grep -rn 'user:' hosts/`.
-- Leave third-party images on their own ID.
+- `/srv/<stack>` belongs to root. Folders inside belong to the container's numeric user ID. No
+  matching user is needed on the server.
+- `bin/deploy` creates missing folders under `/srv/<stack>`, owned by the service's `user:` (root if
+  it has none), mode 750. It never changes a folder that exists.
+- Every service runs as a fixed, non-root ID, set as `user:` in the compose file and, for own
+  images, in the Dockerfile too. IDs start at 10001, are never reused, and are unique across both
+  servers. Find the highest with `grep -rn 'user:' hosts/`.
+- A third-party image that can't run as any user, or must start as root, keeps its own user. Say
+  why in a comment, and if it isn't root, repeat it as a numeric `user:`. Tailscale sidecars run as
+  root, because they manage a network interface; no comment needed.
 
 ## Secrets
 

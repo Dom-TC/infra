@@ -1,0 +1,55 @@
+---
+name: homebox
+
+services:
+  homebox-tailscale:
+    image: tailscale/tailscale:v1.104.7
+    hostname: homebox
+    env_file: secrets.env
+    environment:
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_AUTH_ONCE: "true"
+      TS_USERSPACE: "false"
+      TS_EXTRA_ARGS: --advertise-tags=tag:service
+      TS_BOOT_TIMEOUT: 5m
+      TS_ENABLE_HEALTH_CHECK: "true"
+      TS_LOCAL_ADDR_PORT: 127.0.0.1:41234
+    volumes:
+      - /srv/homebox/tailscale:/var/lib/tailscale
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    cap_add:
+      - net_admin
+    healthcheck:
+      # Healthy once Tailscale has a tailnet IP
+      test: [CMD, wget, -q, --spider, http://127.0.0.1:41234/healthz]
+      interval: 1m
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    restart: unless-stopped
+
+  homebox:
+    image: ghcr.io/sysadminsmedia/homebox:0.27.1-rootless
+    user: "10002:10002"
+    network_mode: service:homebox-tailscale
+    env_file: secrets.env
+    environment:
+      # Caddy is in front, so take the client's address from X-Forwarded-For
+      HBOX_OPTIONS_TRUST_PROXY: "true"
+      HBOX_WEB_PORT: "80"
+      HBOX_OPTIONS_ALLOW_ANALYTICS: "false"
+    volumes:
+      - /srv/homebox/data:/data
+    depends_on:
+      homebox-tailscale:
+        condition: service_healthy
+        restart: true
+    healthcheck:
+      # The image's own check only works on port 7745
+      test: [CMD, wget, -q, -O, /dev/null, http://127.0.0.1/api/v1/status]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    restart: unless-stopped
