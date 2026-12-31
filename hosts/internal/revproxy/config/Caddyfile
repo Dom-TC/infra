@@ -52,5 +52,9 @@ link.djtc.me {
 
 inventory.djtc.me {
 	import cloudflare
-	respond "Update Caddyfile with Homebox Tailscale IP!"
+	reverse_proxy http://100.100.128.54:80 {
+		header_up Host {host}
+		header_up X-Real-IP {remote_host}
+		header_up X-Forwarded-For {remote_host}
+	}
 }
